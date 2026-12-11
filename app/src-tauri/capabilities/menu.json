@@ -1,0 +1,20 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "menu",
+  "description": "The local menu-bar popover only. The main window (the remote Board page) gets no capability, so it can't call these commands.",
+  "windows": [
+    "menu"
+  ],
+  "permissions": [
+    "core:default",
+    "allow-menu-load",
+    "allow-menu-answer",
+    "allow-menu-act",
+    "allow-menu-snooze",
+    "allow-menu-search",
+    "allow-menu-add",
+    "allow-menu-open",
+    "allow-menu-do",
+    "allow-menu-resize"
+  ]
+}

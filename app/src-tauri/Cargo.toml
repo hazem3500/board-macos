@@ -1,6 +1,6 @@
 [package]
 name = "board-mac"
-version = "1.1.1"
+version = "1.2.0"
 description = "Board for macOS: the oz-home Board in a native Mac window, with a menu-bar count and answerable notifications"
 edition = "2021"
 publish = false
