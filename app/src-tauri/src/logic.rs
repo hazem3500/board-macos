@@ -22,7 +22,7 @@ pub enum Nav {
     Message,
     /// Any other web page: the default browser.
     Browser,
-    /// mailto: only: handed to macOS.
+    /// mailto: and T3 Code thread links (t3code://threads/…): handed to macOS.
     MacOs,
     /// Every other scheme (file:, smb:, other apps' schemes…): dropped.
     Drop,
@@ -35,6 +35,7 @@ pub fn navigation(url: &Url) -> Nav {
         "https" if url.port().is_none() && (is_board(url) || url.host_str().is_some_and(|h| ACCESS_HOSTS.contains(&h))) => Nav::Load,
         "https" | "http" => Nav::Browser,
         "mailto" => Nav::MacOs,
+        "t3code" if url.host_str() == Some("threads") => Nav::MacOs,
         _ => Nav::Drop,
     }
 }
@@ -199,6 +200,9 @@ pub enum PageMessage {
     Pair { code: String, client_id: String, client_secret: String },
     External(Url),
     Theme(u8, u8, u8),
+    /// A press on the Board header (the window's title bar): move the window, or zoom it on a double-click.
+    Drag,
+    Zoom,
     Done { request: String, status: i32 },
     Unknown,
 }
@@ -224,6 +228,8 @@ pub fn parse_page_message(url: &Url) -> PageMessage {
             Ok(u) if ["http", "https", "mailto"].contains(&u.scheme()) => PageMessage::External(u),
             _ => PageMessage::Unknown,
         },
+        "drag" => PageMessage::Drag,
+        "zoom" => PageMessage::Zoom,
         "theme" => parse_rgb(&query("bg")).map(|(r, g, b)| PageMessage::Theme(r, g, b)).unwrap_or(PageMessage::Unknown),
         "done" => {
             let request = query("r");
@@ -234,6 +240,12 @@ pub fn parse_page_message(url: &Url) -> PageMessage {
         }
         _ => PageMessage::Unknown,
     }
+}
+
+/// A dark surface (relative luminance under 0.18, roughly where text on it switches from dark to light).
+pub fn is_dark(r: u8, g: u8, b: u8) -> bool {
+    let lin = |c: u8| { let c = c as f64 / 255.0; if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) } };
+    0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b) < 0.18
 }
 
 /// "rgb(9, 9, 11)" or "rgba(250, 250, 250, 1)" from getComputedStyle.
@@ -324,6 +336,9 @@ mod tests {
         assert_eq!(parse_page_message(&js), PageMessage::Unknown);
         let theme = Url::parse("board-app://theme?bg=rgb(9%2C%209%2C%2011)").unwrap();
         assert_eq!(parse_page_message(&theme), PageMessage::Theme(9, 9, 11));
+        assert!(is_dark(18, 18, 18) && !is_dark(247, 247, 247));
+        assert_eq!(parse_page_message(&Url::parse("board-app://drag").unwrap()), PageMessage::Drag);
+        assert_eq!(parse_page_message(&Url::parse("board-app://zoom").unwrap()), PageMessage::Zoom);
         let done = Url::parse("board-app://done?r=abcdef0123&s=201").unwrap();
         assert_eq!(parse_page_message(&done), PageMessage::Done { request: "abcdef0123".into(), status: 201 });
     }
@@ -356,6 +371,8 @@ mod tests {
         assert_eq!(nav("https://board.zem.cool:8443/"), Nav::Browser);
         assert_eq!(nav("https://evil.cloudflareaccess.com/"), Nav::Browser);
         assert_eq!(nav("mailto:a@b.c"), Nav::MacOs);
+        assert_eq!(nav("t3code://threads/env-1/mcp%3Aabc"), Nav::MacOs);
+        assert_eq!(nav("t3code://settings"), Nav::Drop);
     }
 
     #[test]
