@@ -82,7 +82,7 @@ pub fn desk() -> serde_json::Value {
         .collect();
     serde_json::json!({
         "needs": needs,
-        "count": 4,
+        "count": needs.len(),
         "now": [{
             "id": "t3:demo-thread", "title": "Fortress: pick the onboarding copy", "label": "Waiting on your reply", "project": "fortress",
             "wait": "reply", "since": ago(22), "active": ago(22), "pr": null, "canReply": true,

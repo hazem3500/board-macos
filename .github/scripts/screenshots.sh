@@ -59,11 +59,6 @@ sleep 2; shot 04-popover-light
 osascript -e 'tell application "System Events" to keystroke "mac"' 2>/dev/null
 sleep 1.5; shot 05-popover-search
 osascript -e 'tell application "System Events" to key code 53' -e 'delay 0.3' -e 'tell application "System Events" to key code 53' 2>/dev/null; sleep 1
-# The same in dark mode.
-osascript -e 'tell application "System Events" to tell appearance preferences to set dark mode to true' 2>&1 | head -2; sleep 2
-open "board://menu"; sleep 2; shot 04-popover-dark
-osascript -e 'tell application "System Events" to key code 53' 2>/dev/null; sleep 1
-osascript -e 'tell application "System Events" to tell appearance preferences to set dark mode to false' 2>/dev/null; sleep 1
 # Quick add, opened the way Shortcuts or a link would.
 open "board://add?text=Book%20the%20dentist%20for%20next%20week"
 sleep 2; shot 06-quick-add
@@ -76,12 +71,18 @@ sleep 2; shot 07-notification-center
 cliclick "m:880,120" 2>/dev/null; sleep 1; shot 08-notification-hover
 cliclick "kp:esc" 2>/dev/null
 quit
-# A Mac that isn't connected yet: the popover's Connect panel, light and dark.
+# Dark mode: System Events can't flip it on the runner, so set the global style and relaunch (apps read it at launch).
+dark() { defaults write -g AppleInterfaceStyle Dark; killall cfprefsd 2>/dev/null; sleep 1; }
+light() { defaults delete -g AppleInterfaceStyle 2>/dev/null; killall cfprefsd 2>/dev/null; sleep 1; }
+dark; launch; sleep 6
+open "board://menu"; sleep 2; shot 04-popover-dark
+osascript -e 'tell application "System Events" to key code 53' 2>/dev/null
+quit
+# A Mac that isn't connected yet: the popover's Connect panel, dark then light.
+launch unpaired; sleep 6
+open "board://menu"; sleep 2; shot 09-popover-not-connected-dark
+quit; light
 launch unpaired; sleep 6
 open "board://menu"; sleep 2; shot 09-popover-not-connected
-osascript -e 'tell application "System Events" to key code 53' 2>/dev/null
-osascript -e 'tell application "System Events" to tell appearance preferences to set dark mode to true' 2>/dev/null; sleep 2
-open "board://menu"; sleep 2; shot 09-popover-not-connected-dark
-osascript -e 'tell application "System Events" to tell appearance preferences to set dark mode to false' 2>/dev/null
 quit
 ls -la "$out"
