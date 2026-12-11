@@ -18,7 +18,7 @@ use tauri::menu::{AboutMetadata, CheckMenuItem, Menu, MenuEvent, MenuItem, Prede
 use tauri::tray::{TrayIcon, TrayIconBuilder};
 use tauri::webview::PageLoadEvent;
 use tauri::window::Color;
-use tauri::{AppHandle, Emitter, Manager, RunEvent, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent, Wry};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, Theme, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent, Wry};
 use tauri_plugin_autostart::ManagerExt as _;
 use tauri_plugin_deep_link::DeepLinkExt;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
@@ -94,9 +94,14 @@ fn paired(app: &AppHandle) -> bool {
 // ---------- main window ----------
 
 /// Glue for the Board page inside the app (only on board.zem.cool): links to other sites open in the default browser,
-/// and the page's background colour reaches the native title bar so the two read as one surface.
+/// the page is told it runs in the Mac app (`board-mac` on <html>, so its header becomes the title bar beside the
+/// traffic lights), a press on that header moves the window, and the page's surface colour reaches the window so the
+/// edges, the title bar and the overscroll read as one surface. The page paints its colours in oklch, which the app
+/// can't parse, so a 1×1 canvas turns whatever the page uses into sRGB; transparent layers are skipped.
 const PAGE_SCRIPT: &str = r#"(() => {
   if (location.origin !== 'https://board.zem.cool') return;
+  const root = document.documentElement;
+  root.classList.add('board-mac');
   const send = path => location.assign('board-app://' + path);
   const outside = href => { try { const u = new URL(href, location.href); return /^(https?|mailto):$/.test(u.protocol) && u.origin !== location.origin ? u.href : null } catch { return null } };
   document.addEventListener('click', e => {
@@ -106,16 +111,44 @@ const PAGE_SCRIPT: &str = r#"(() => {
   }, true);
   const open = window.open;
   window.open = (url, ...rest) => { const u = outside(url); if (u) { send('external?u=' + encodeURIComponent(u)); return null } return open.call(window, url, ...rest) };
+
+  // The header is the title bar: drag it to move the window, double-click it to zoom. Controls in it stay controls.
+  const still = 'a,button,input,select,textarea,label,summary,[role=button],[role=tab],[role=link],[contenteditable=""],[contenteditable=true]';
+  const onBar = t => t instanceof Element && !!t.closest('[data-app-drag]') && !t.closest(still);
+  // The second press of a double-click zooms: the first already went to the native drag, so no dblclick follows.
+  addEventListener('mousedown', e => { if (e.button === 0 && e.detail <= 2 && onBar(e.target)) { e.preventDefault(); send(e.detail === 2 ? 'zoom' : 'drag') } }, true);
+  // Full screen hides the traffic lights, so the header gives their room back.
+  const full = () => root.classList.toggle('board-mac-full', innerWidth >= screen.width && innerHeight >= screen.height);
+  addEventListener('resize', full);
+  full();
+
+  const ink = document.createElement('canvas'); ink.width = ink.height = 1;
+  const pen = ink.getContext('2d', { willReadFrequently: true });
+  const solid = c => {
+    if (!c || !pen) return null;
+    pen.clearRect(0, 0, 1, 1); pen.fillStyle = 'rgba(0, 0, 0, 0)'; pen.fillStyle = c; pen.fillRect(0, 0, 1, 1);
+    const [r, g, b, a] = pen.getImageData(0, 0, 1, 1).data;
+    return a >= 250 ? 'rgb(' + r + ', ' + g + ', ' + b + ')' : null;
+  };
+  const surface = () => {
+    for (const el of [document.body, root]) { const c = el && solid(getComputedStyle(el).backgroundColor); if (c) return c }
+    return solid(document.querySelector('meta[name="theme-color"]')?.content);
+  };
   let last = '';
-  const tell = () => { const bg = getComputedStyle(document.body || document.documentElement).backgroundColor; if (bg && bg !== last) { last = bg; send('theme?bg=' + encodeURIComponent(bg)) } };
+  const tell = force => { const bg = surface(); if (bg && (force || bg !== last)) { last = bg; send('theme?bg=' + encodeURIComponent(bg)) } };
   addEventListener('DOMContentLoaded', () => {
     tell();
-    new MutationObserver(() => requestAnimationFrame(tell)).observe(document.documentElement, { attributes: true });
-    matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => requestAnimationFrame(tell));
+    new MutationObserver(() => requestAnimationFrame(() => tell())).observe(root, { attributes: true, attributeFilter: ['class', 'style', 'data-theme'] });
+    matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => requestAnimationFrame(() => tell(true)));
   });
   // The app takes messages only once the page has finished loading: say the colour again then.
-  addEventListener('load', () => setTimeout(() => { last = ''; tell() }, 300));
+  addEventListener('load', () => setTimeout(() => tell(true), 300));
 })();"#;
+
+/// The page's own surface colours (styles.css --background), used before the page has painted so a dark Mac never
+/// flashes white: light oklch(0.978 0 0), dark oklch(0.18 0 0).
+const LIGHT_SURFACE: Color = Color(247, 247, 247, 255);
+const DARK_SURFACE: Color = Color(18, 18, 18, 255);
 
 fn main_window(app: &AppHandle) -> Option<WebviewWindow> {
     app.get_webview_window("main")
@@ -127,7 +160,7 @@ fn create_main(app: &AppHandle, visible: bool) -> tauri::Result<WebviewWindow> {
         .title("Board")
         .inner_size(1200.0, 820.0)
         .min_inner_size(420.0, 520.0)
-        .visible(visible)
+        .visible(false)
         .user_agent(&user_agent())
         .initialization_script(PAGE_SCRIPT)
         .on_navigation(move |url| on_navigation(&handle, url))
@@ -139,14 +172,45 @@ fn create_main(app: &AppHandle, visible: bool) -> tauri::Result<WebviewWindow> {
                 shared(window.app_handle()).state.lock().unwrap().page = None;
             }
         });
+    // The page runs under a transparent title bar and its 52 px header is the title bar: the traffic lights sit in it,
+    // centred, beside "Board" (styles.css `.board-mac`).
     #[cfg(target_os = "macos")]
-    let builder = builder.title_bar_style(tauri::TitleBarStyle::Transparent).hidden_title(true);
-    builder.build()
+    let builder = builder
+        .title_bar_style(tauri::TitleBarStyle::Overlay)
+        .hidden_title(true)
+        .traffic_light_position(tauri::LogicalPosition::new(20.0, 20.0));
+    let window = builder.build()?;
+    // Built hidden, so its first frame is already the page's last surface (or the Mac's light or dark one), never a
+    // white window.
+    let dark = window.theme().map(|t| t == Theme::Dark).unwrap_or(false);
+    let surface = saved_surface(app).unwrap_or(if dark { DARK_SURFACE } else { LIGHT_SURFACE });
+    let _ = window.set_background_color(Some(surface));
+    let Color(r, g, b, _) = surface;
+    let _ = window.set_theme(Some(if logic::is_dark(r, g, b) { Theme::Dark } else { Theme::Light }));
+    if visible {
+        let _ = window.show();
+    }
+    Ok(window)
+}
+
+/// The page's surface colour from the last run (app config dir, `surface`: "r,g,b").
+fn saved_surface(app: &AppHandle) -> Option<Color> {
+    let text = std::fs::read_to_string(app.path().app_config_dir().ok()?.join("surface")).ok()?;
+    let mut parts = text.trim().split(',').map(|p| p.trim().parse::<u8>().ok());
+    let (r, g, b) = (parts.next()??, parts.next()??, parts.next()??);
+    Some(Color(r, g, b, 255))
+}
+
+fn save_surface(app: &AppHandle, r: u8, g: u8, b: u8) {
+    if let Ok(dir) = app.path().app_config_dir() {
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(dir.join("surface"), format!("{r},{g},{b}"));
+    }
 }
 
 /// Every navigation in the main window (logic::navigation, review change 1). `board-app://` is the page talking to the
 /// app: handled here and cancelled, so it never leaves the app. Only the Board and its Access sign-in load in place;
-/// other web pages open in the default browser; only mailto: goes to macOS; anything else is dropped.
+/// other web pages open in the default browser; only mailto: and T3 Code thread links go to macOS; anything else is dropped.
 fn on_navigation(app: &AppHandle, url: &Url) -> bool {
     match logic::navigation(url) {
         Nav::Load => true,
@@ -214,6 +278,19 @@ async fn page_message(app: &AppHandle, url: &Url) {
         PageMessage::Theme(r, g, b) => {
             if let Some(w) = main_window(app) {
                 let _ = w.set_background_color(Some(Color(r, g, b, 255)));
+                // The traffic lights and window chrome follow the page's own pick (Light, Dark or System).
+                let _ = w.set_theme(Some(if logic::is_dark(r, g, b) { Theme::Dark } else { Theme::Light }));
+            }
+            save_surface(app, r, g, b);
+        }
+        PageMessage::Drag => {
+            if let Some(w) = main_window(app) {
+                let _ = w.start_dragging();
+            }
+        }
+        PageMessage::Zoom => {
+            if let Some(w) = main_window(app) {
+                let _ = if w.is_maximized().unwrap_or(false) { w.unmaximize() } else { w.maximize() };
             }
         }
         PageMessage::Done { request, status } => {
@@ -251,13 +328,23 @@ fn open_in_main(app: &AppHandle, url: Url) {
     show_main(app);
 }
 
-/// Runs a key the Board page already understands (n: new task, 1-4: views, /: search, ⌘K: commands).
+/// Runs a key the Board page already understands (n: new task, /: search, ⌘K: commands).
 fn page_key(app: &AppHandle, key: &str, meta: bool) {
     if let Some(w) = main_window(app) {
         let script = format!(
             "(() => {{ if (!{meta}) document.activeElement?.blur?.(); const t = document.activeElement || document.body; t.dispatchEvent(new KeyboardEvent('keydown', {{ key: {key}, metaKey: {meta}, bubbles: true, cancelable: true }})) }})()",
             key = js_string(key)
         );
+        let _ = w.eval(script);
+    }
+    show_main(app);
+}
+
+/// Switches the Board page to one of its views by its link (#/needs), never by a key: a digit would reach the page's own
+/// shortcuts (For you reads 1-9 as an answer to the selected ask).
+fn page_view(app: &AppHandle, view: &str) {
+    if let Some(w) = main_window(app) {
+        let script = format!("(() => {{ location.hash = {hash} }})()", hash = js_string(&format!("#/{view}")));
         let _ = w.eval(script);
     }
     show_main(app);
@@ -604,10 +691,10 @@ fn on_menu(app: &AppHandle, event: MenuEvent) {
                 open_in_main(app, card_url(&item.id, None));
             }
         }
-        ["more"] | ["view", "needs"] => page_key(app, "1", false),
-        ["view", "board"] => page_key(app, "2", false),
-        ["view", "priorities"] => page_key(app, "3", false),
-        ["view", "activity"] => page_key(app, "4", false),
+        ["more"] | ["view", "needs"] => page_view(app, "you"),
+        ["view", "board"] => page_view(app, "board"),
+        ["view", "priorities"] => page_view(app, "priorities"),
+        ["view", "activity"] => page_view(app, "activity"),
         ["new-task"] => page_key(app, "n", false),
         ["find"] => page_key(app, "/", false),
         ["palette"] => page_key(app, "k", true),
@@ -820,8 +907,8 @@ fn handle_link(app: &AppHandle, raw: &str) {
     match parse_link(raw) {
         Link::Show => show_main(app),
         Link::View(view) => match view.as_str() {
-            "needs" => page_key(app, "1", false),
-            "board" => page_key(app, "2", false),
+            "needs" => page_view(app, "you"),
+            "board" => page_view(app, "board"),
             _ => open_in_main(app, board_url("/oz/#/projects")),
         },
         Link::Card(id) => open_in_main(app, card_url(&id, None)),
@@ -911,7 +998,7 @@ fn app_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         "View",
         true,
         &[
-            &item("view:needs", "Needs Me", Some("CmdOrCtrl+1"))?,
+            &item("view:needs", "For You", Some("CmdOrCtrl+1"))?,
             &item("view:board", "Board", Some("CmdOrCtrl+2"))?,
             &item("view:priorities", "Priorities", Some("CmdOrCtrl+3"))?,
             &item("view:activity", "Activity", Some("CmdOrCtrl+4"))?,

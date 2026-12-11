@@ -21,7 +21,7 @@ Reads, answers and Work mode use the signed device routes (`/api/device/*`), the
 Android app: the Board page hands the app a one-time code and the device-tier Access token (`pwa.js` `pairAppUrl`,
 caught inside the app's own web view), the app makes a P-256 key and keeps the credential in the login Keychain. The
 Mac shows in the Board's Devices list and can be revoked there. Only the Board and its Access sign-in load in the main
-window (other sites open in the browser; only mailto: goes to macOS), and the app's commands are granted to the Quick
+window (other sites open in the browser; only mailto: and T3 Code thread links (`t3code://threads/…`) go to macOS), and the app's commands are granted to the Quick
 add panel only.
 
 ## First open (not notarized)
