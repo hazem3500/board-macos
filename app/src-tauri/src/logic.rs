@@ -277,6 +277,19 @@ pub fn quick_add_body(title: &str, note: &str, id: &str) -> Option<serde_json::V
     Some(serde_json::json!({ "channel": "personal/inbox", "text": text, "labels": { "status": "todo" }, "id": id }))
 }
 
+/// A window frame (x, y, width, height) moved and shrunk to fit inside the screen's usable area (below the menu bar,
+/// beside the Dock). A frame saved on a bigger or other display would otherwise reopen taller than the screen, its
+/// top under the menu bar and its bottom off the edge. `None` when it already fits.
+pub fn fit_frame(frame: (i32, i32, u32, u32), area: (i32, i32, u32, u32)) -> Option<(i32, i32, u32, u32)> {
+    let (x, y, w, h) = frame;
+    let (ax, ay, aw, ah) = area;
+    let (fw, fh) = (w.min(aw), h.min(ah));
+    let fx = x.clamp(ax, ax + (aw - fw) as i32);
+    let fy = y.clamp(ay, ay + (ah - fh) as i32);
+    let fitted = (fx, fy, fw, fh);
+    (fitted != frame).then_some(fitted)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -379,5 +392,18 @@ mod tests {
     fn short_titles() {
         assert_eq!(short("a  b\nc", 10), "a b c");
         assert_eq!(short("abcdefghij", 5), "abcd…");
+    }
+
+    #[test]
+    fn fit_frame_keeps_the_window_on_screen() {
+        // 1512x949 points below a 33 pt menu bar on a MacBook screen.
+        let area = (0, 33, 1512, 949);
+        assert_eq!(fit_frame((100, 100, 1200, 820), area), None);
+        // Saved on a taller display: shrunk to the usable height and moved below the menu bar.
+        assert_eq!(fit_frame((656, 0, 856, 1100), area), Some((656, 33, 856, 949)));
+        // Hanging off the right edge: moved back in.
+        assert_eq!(fit_frame((1000, 100, 1200, 820), area), Some((312, 100, 1200, 820)));
+        // Wider than the screen: fits the width too.
+        assert_eq!(fit_frame((-50, 40, 2000, 800), area), Some((0, 40, 1512, 800)));
     }
 }

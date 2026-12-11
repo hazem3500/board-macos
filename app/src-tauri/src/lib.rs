@@ -118,7 +118,7 @@ const PAGE_SCRIPT: &str = r#"(() => {
   // The second press of a double-click zooms: the first already went to the native drag, so no dblclick follows.
   addEventListener('mousedown', e => { if (e.button === 0 && e.detail <= 2 && onBar(e.target)) { e.preventDefault(); send(e.detail === 2 ? 'zoom' : 'drag') } }, true);
   // Full screen hides the traffic lights, so the header gives their room back.
-  const full = () => root.classList.toggle('board-mac-full', innerWidth >= screen.width && innerHeight >= screen.height);
+  const full = () => root.classList.toggle('board-mac-full', innerWidth === screen.width && innerHeight === screen.height);
   addEventListener('resize', full);
   full();
 
@@ -180,6 +180,7 @@ fn create_main(app: &AppHandle, visible: bool) -> tauri::Result<WebviewWindow> {
         .hidden_title(true)
         .traffic_light_position(tauri::LogicalPosition::new(20.0, 20.0));
     let window = builder.build()?;
+    fit_to_screen(&window);
     // Built hidden, so its first frame is already the page's last surface (or the Mac's light or dark one), never a
     // white window.
     let dark = window.theme().map(|t| t == Theme::Dark).unwrap_or(false);
@@ -191,6 +192,29 @@ fn create_main(app: &AppHandle, visible: bool) -> tauri::Result<WebviewWindow> {
         let _ = window.show();
     }
     Ok(window)
+}
+
+/// Keeps the main window inside the usable part of its screen (logic::fit_frame). Runs after the saved size and place
+/// are restored, and again when the window lands on a display with another scale.
+fn fit_to_screen(window: &WebviewWindow) {
+    if window.is_fullscreen().unwrap_or(false) || window.is_maximized().unwrap_or(false) {
+        return;
+    }
+    let Some(monitor) = window.current_monitor().ok().flatten().or_else(|| window.primary_monitor().ok().flatten()) else {
+        return;
+    };
+    let (Ok(pos), Ok(outer), Ok(inner)) = (window.outer_position(), window.outer_size(), window.inner_size()) else {
+        return;
+    };
+    let area = monitor.work_area();
+    let frame = (pos.x, pos.y, outer.width, outer.height);
+    let usable = (area.position.x, area.position.y, area.size.width, area.size.height);
+    if let Some((x, y, w, h)) = logic::fit_frame(frame, usable) {
+        // set_size takes the inner size; the frame around it keeps its own thickness.
+        let (dw, dh) = (outer.width.saturating_sub(inner.width), outer.height.saturating_sub(inner.height));
+        let _ = window.set_size(tauri::PhysicalSize::new(w.saturating_sub(dw), h.saturating_sub(dh)));
+        let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
+    }
 }
 
 /// The page's surface colour from the last run (app config dir, `surface`: "r,g,b").
@@ -1100,6 +1124,11 @@ pub fn run() {
                 // Closing the window keeps Board in the menu bar; the Dock icon or ⌘⇧0 brings it back.
                 api.prevent_close();
                 let _ = window.hide();
+            }
+            WindowEvent::ScaleFactorChanged { .. } if window.label() == "main" => {
+                if let Some(w) = main_window(window.app_handle()) {
+                    fit_to_screen(&w);
+                }
             }
             WindowEvent::Focused(false) if window.label() == "quick" => {
                 let _ = window.hide();
