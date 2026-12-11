@@ -89,6 +89,8 @@ pub enum ApiError {
     /// The Board said this device is gone (revoked or expired): pair again.
     Revoked,
     NotPaired,
+    /// Paired before the Mac app had its own device kind: the desk routes need one reconnect.
+    DeskOnly,
     Status(u16, String),
     Network(#[allow(dead_code)] String),
 }
@@ -98,6 +100,7 @@ impl std::fmt::Display for ApiError {
         match self {
             ApiError::Revoked => write!(f, "This Mac was disconnected from the Board"),
             ApiError::NotPaired => write!(f, "This Mac isn't connected to the Board yet"),
+            ApiError::DeskOnly => write!(f, "Reconnect this Mac to search and add from here"),
             ApiError::Status(409, _) => write!(f, "Already answered"),
             ApiError::Status(429, _) => write!(f, "Too many requests; try again in a minute"),
             ApiError::Status(code, message) if !message.is_empty() => write!(f, "{message} ({code})"),
@@ -165,6 +168,9 @@ impl Api {
         if status == 401 && parsed["code"] == "device-revoked" {
             return Err(ApiError::Revoked);
         }
+        if status == 403 && parsed["code"] == "desk-only" {
+            return Err(ApiError::DeskOnly);
+        }
         Err(ApiError::Status(status, parsed["error"].as_str().unwrap_or("").to_string()))
     }
 
@@ -197,6 +203,18 @@ impl Api {
             Answer::Text(text) => serde_json::json!({ "cardId": card, "text": text }),
         };
         self.signed(cred, reqwest::Method::POST, "/api/device/answer", Some(body.to_string())).await.map(|_| ())
+    }
+
+    /// The popover's reads and acts (devices.mjs desk tier, open to Raycast and the Mac app): the JSON goes to the
+    /// local popover page as it came, so the page and the Board share one shape.
+    pub async fn get_value(&self, cred: &Credential, path: &str) -> Result<serde_json::Value, ApiError> {
+        let text = self.signed(cred, reqwest::Method::GET, path, None).await?;
+        serde_json::from_str(&text).map_err(|e| ApiError::Network(e.to_string()))
+    }
+
+    pub async fn post_value(&self, cred: &Credential, path: &str, body: serde_json::Value) -> Result<serde_json::Value, ApiError> {
+        let text = self.signed(cred, reqwest::Method::POST, path, Some(body.to_string())).await?;
+        Ok(serde_json::from_str(&text).unwrap_or(serde_json::Value::Null))
     }
 
     /// Redeems a one-time code from the signed-in Board page: a fresh key for this Mac, registered through Access.

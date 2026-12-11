@@ -9,7 +9,7 @@ rm -rf "$app"; cp -R "$src" "$app"; xattr -cr "$app"
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$app"
 brew install -q cliclick >/dev/null 2>&1 || true
 shot() { screencapture -x "$out/$1.png"; echo "shot $1"; }
-launch() { open -n -a "$app" --env BOARD_DEMO=1; }
+launch() { open -n -a "$app" --env "BOARD_DEMO=${1:-1}"; }
 quit() { osascript -e 'tell application "Board" to quit' 2>/dev/null; sleep 2; pkill -x Board 2>/dev/null; sleep 1; }
 ncprefs() { plutil -convert xml1 -o - ~/Library/Preferences/com.apple.ncprefs.plist 2>/dev/null | grep -A12 "$bundle" | head -30; }
 
@@ -49,16 +49,21 @@ osascript -e 'display notification "If this shows, banners work on the runner" w
 launch; sleep 5
 shot 02-notifications
 sleep 2; shot 03-notifications-later
-# Menu-bar dropdown: click Board's status item where macOS put it.
+# The menu-bar popover: click Board's status item where macOS put it (board://menu is the fallback).
 pos=$(osascript -e 'tell application "System Events" to tell process "Board" to get {position, size} of menu bar item 1 of menu bar 2' 2>&1)
 echo "status item: $pos"
 read -r x y w h <<<"$(echo "$pos" | tr -d ' ' | tr ',' ' ')"
-if [[ -n "${h:-}" ]]; then cliclick "c:$((x + w / 2)),$((y + h / 2))"; fi
-sleep 1.5; shot 04-menu-bar
-# Into the first card's submenu (its answers).
-cliclick "kp:arrow-down" "kp:arrow-right" 2>&1 | head -2
-sleep 1; shot 05-menu-answer
-cliclick "kp:esc" "kp:esc" "kp:esc" 2>/dev/null; sleep 1
+if [[ -n "${h:-}" ]]; then cliclick "c:$((x + w / 2)),$((y + h / 2))"; else open "board://menu"; fi
+sleep 2; shot 04-popover-light
+# Search or add: typing searches the Board and offers "Add" at the bottom.
+osascript -e 'tell application "System Events" to keystroke "mac"' 2>/dev/null
+sleep 1.5; shot 05-popover-search
+osascript -e 'tell application "System Events" to key code 53' -e 'delay 0.3' -e 'tell application "System Events" to key code 53' 2>/dev/null; sleep 1
+# The same in dark mode.
+osascript -e 'tell application "System Events" to tell appearance preferences to set dark mode to true' 2>&1 | head -2; sleep 2
+open "board://menu"; sleep 2; shot 04-popover-dark
+osascript -e 'tell application "System Events" to key code 53' 2>/dev/null; sleep 1
+osascript -e 'tell application "System Events" to tell appearance preferences to set dark mode to false' 2>/dev/null; sleep 1
 # Quick add, opened the way Shortcuts or a link would.
 open "board://add?text=Book%20the%20dentist%20for%20next%20week"
 sleep 2; shot 06-quick-add
@@ -70,5 +75,13 @@ osascript -e 'tell application "System Events" to tell process "ControlCenter" t
 sleep 2; shot 07-notification-center
 cliclick "m:880,120" 2>/dev/null; sleep 1; shot 08-notification-hover
 cliclick "kp:esc" 2>/dev/null
+quit
+# A Mac that isn't connected yet: the popover's Connect panel, light and dark.
+launch unpaired; sleep 6
+open "board://menu"; sleep 2; shot 09-popover-not-connected
+osascript -e 'tell application "System Events" to key code 53' 2>/dev/null
+osascript -e 'tell application "System Events" to tell appearance preferences to set dark mode to true' 2>/dev/null; sleep 2
+open "board://menu"; sleep 2; shot 09-popover-not-connected-dark
+osascript -e 'tell application "System Events" to tell appearance preferences to set dark mode to false' 2>/dev/null
 quit
 ls -la "$out"

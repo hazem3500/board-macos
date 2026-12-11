@@ -1,5 +1,6 @@
 //! Board for macOS. The main window is the same https://board.zem.cool/oz/ page (Cloudflare Access session in
-//! WebKit's persistent store, no UI fork). Native parts: a menu-bar count with a dropdown you can answer from, Dock
+//! WebKit's persistent store, no UI fork). Native parts: a menu-bar count with a popover you can answer, snooze,
+//! search and add from (a right-click still gives the plain menu), Dock
 //! badge, notifications with answer buttons and inline reply, ⌥⌘B Quick add panel, Work mode, board:// links,
 //! Services, the app menu and auto-update. Reads and answers use the signed device routes (api.rs), paired from the
 //! signed-in Board page; Quick add goes through the signed-in page itself, so it adds no new credential.
@@ -8,14 +9,18 @@ mod demo;
 pub mod logic;
 #[cfg(target_os = "macos")]
 mod mac;
+mod menu;
+mod update;
+
+use crate::menu::show_menu;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use tauri::menu::{AboutMetadata, CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
-use tauri::tray::{TrayIcon, TrayIconBuilder};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use tauri::webview::PageLoadEvent;
 use tauri::window::Color;
 use tauri::{AppHandle, Emitter, Manager, RunEvent, Theme, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent, Wry};
@@ -26,7 +31,7 @@ use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_updater::UpdaterExt;
 
 use crate::api::{Answer, Api, ApiError, Credential};
-use crate::logic::{Nav, board_url, card_url, is_board, js_string, parse_link, parse_page_message, quick_add_body, short, Item, Link, Needs, PageMessage, Work};
+use crate::logic::{Nav, board_url, card_url, is_board, js_string, parse_link, parse_page_message, quick_add_body, short, Item, Link, Needs, PageMessage, UpdateAsk, Work};
 
 const POLL: Duration = Duration::from_secs(30);
 const UPDATE_EVERY: Duration = Duration::from_secs(6 * 3600);
@@ -34,6 +39,10 @@ const MENU_ITEMS: usize = 8;
 const QUICK_SHORTCUT: &str = "CmdOrCtrl+Alt+B";
 
 static APP: OnceLock<AppHandle> = OnceLock::new();
+
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
 
 fn user_agent() -> String {
     // Safari's own string, so sign-in pages treat the window like Safari, plus a token the Board page looks for.
@@ -56,12 +65,18 @@ struct State {
     known: HashMap<String, Item>,
     /// What the tray menu lists, by index (menu ids carry the index, not the card id).
     menu: Vec<Item>,
+    /// A newer version already downloaded and installed: the next launch runs it.
     update: Option<String>,
+    upd: update::Upd,
     /// The page the main window last loaded, so page messages are only taken from the Board itself.
     page: Option<Url>,
     pair_prompted: bool,
     panel: Panel,
     zoom: f64,
+    /// Cards snoozed from the popover: card id to the time (ms) they come back. Kept in the app config dir.
+    snoozed: HashMap<String, u64>,
+    /// When the popover last hid because it lost focus: a click on the tray icon that caused it shouldn't reopen it.
+    menu_hidden: Option<Instant>,
 }
 
 #[derive(Clone, Default, Serialize)]
@@ -79,6 +94,8 @@ struct Shared {
     api: Api,
     wake: tokio::sync::Notify,
     demo: bool,
+    /// BOARD_DEMO=unpaired: the demo as a Mac that isn't connected yet (for the not-connected screenshot).
+    unpaired_demo: bool,
     pending: Mutex<HashMap<String, tokio::sync::oneshot::Sender<i32>>>,
 }
 
@@ -88,7 +105,7 @@ fn shared(app: &AppHandle) -> Arc<Shared> {
 
 fn paired(app: &AppHandle) -> bool {
     let s = shared(app);
-    s.demo || s.cred.lock().unwrap().is_some()
+    (s.demo && !s.unpaired_demo) || s.cred.lock().unwrap().is_some()
 }
 
 // ---------- main window ----------
@@ -290,6 +307,7 @@ async fn page_message(app: &AppHandle, url: &Url) {
                     *s.cred.lock().unwrap() = Some(cred);
                     s.state.lock().unwrap().seeded = false;
                     notify_permission(app);
+                    update::push(app);
                     note(app, "This Mac is connected", "Cards that need you now show in the menu bar and as notifications you can answer.");
                     s.wake.notify_one();
                 }
@@ -322,6 +340,15 @@ async fn page_message(app: &AppHandle, url: &Url) {
                 let _ = tx.send(status);
             }
         }
+        PageMessage::Update(ask) => match ask {
+            UpdateAsk::Status => update::push(app),
+            UpdateAsk::Auto(on) => update::set_auto(app, on),
+            UpdateAsk::Check | UpdateAsk::Install => {
+                let how = if ask == UpdateAsk::Check { update::How::Page } else { update::How::Install };
+                let app = app.clone();
+                tauri::async_runtime::spawn(async move { update::check(&app, how).await });
+            }
+        },
         PageMessage::Unknown => {}
     }
 }
@@ -389,6 +416,10 @@ async fn poll(app: AppHandle) {
 
 async fn refresh(app: &AppHandle) {
     let s = shared(app);
+    if s.demo && s.unpaired_demo {
+        render(app);
+        return;
+    }
     if s.demo {
         let (needs, work) = {
             let state = s.state.lock().unwrap();
@@ -497,39 +528,51 @@ fn notify_permission(app: &AppHandle) {
 
 // ---------- answering ----------
 
+/// Sends one answer and, once the Board has it (or already had it), drops the card everywhere: list, count, notification.
+async fn send_answer(app: &AppHandle, card: &str, reply: Answer) -> Result<(), ApiError> {
+    let s = shared(app);
+    let result = if s.demo {
+        Ok(())
+    } else {
+        let cred = s.cred.lock().unwrap().clone();
+        match cred {
+            Some(cred) => s.api.answer(&cred, card, reply).await,
+            None => Err(ApiError::NotPaired),
+        }
+    };
+    match result {
+        Ok(()) | Err(ApiError::Status(409, _)) => {
+            {
+                let mut state = s.state.lock().unwrap();
+                if let Some(needs) = state.needs.as_mut() {
+                    if needs.items.iter().any(|i| i.id == card) {
+                        needs.count = needs.count.saturating_sub(1);
+                    }
+                    needs.items.retain(|i| i.id != card);
+                }
+                state.shown.remove(card);
+                state.snoozed.remove(card);
+            }
+            remove_notifications(app, vec![card.to_string()]);
+            render(app);
+            if !s.demo {
+                s.wake.notify_one();
+            }
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
 fn answer(app: &AppHandle, card: String, reply: Answer) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        let s = shared(&app);
         let picked = match &reply {
             Answer::Option(o) => Some(o.clone()),
             Answer::Text(_) => None,
         };
-        let result = if s.demo {
-            Ok(())
-        } else {
-            let cred = s.cred.lock().unwrap().clone();
-            match cred {
-                Some(cred) => s.api.answer(&cred, &card, reply).await,
-                None => Err(ApiError::NotPaired),
-            }
-        };
-        match result {
-            Ok(()) | Err(ApiError::Status(409, _)) => {
-                {
-                    let mut state = s.state.lock().unwrap();
-                    if let Some(needs) = state.needs.as_mut() {
-                        needs.items.retain(|i| i.id != card);
-                        needs.count = needs.count.saturating_sub(1);
-                    }
-                    state.shown.remove(&card);
-                }
-                remove_notifications(&app, vec![card]);
-                render(&app);
-                if !s.demo {
-                    s.wake.notify_one();
-                }
-            }
+        match send_answer(&app, &card, reply).await {
+            Ok(()) => {}
             Err(e) => {
                 // Like Android: open the card with the option picked, one tap to send it from the Board page.
                 note(&app, "Couldn't send your answer", &format!("{e}. The card is open in Board."));
@@ -614,9 +657,18 @@ fn render(app: &AppHandle) {
 fn render_now(app: &AppHandle) -> tauri::Result<()> {
     let s = shared(app);
     let is_paired = paired(app);
-    let (needs, work, offline, update) = {
-        let state = s.state.lock().unwrap();
-        (state.needs.clone(), state.work.clone(), state.offline, state.update.clone())
+    let (needs, work, offline, update, latest) = {
+        let mut state = s.state.lock().unwrap();
+        let now = now_ms();
+        state.snoozed.retain(|_, until| *until > now);
+        let mut needs = state.needs.clone();
+        // A snoozed card leaves the count and the lists until it comes back.
+        if let Some(n) = needs.as_mut() {
+            let before = n.items.len();
+            n.items.retain(|i| !state.snoozed.contains_key(&i.id));
+            n.count = n.count.saturating_sub(before - n.items.len());
+        }
+        (needs, state.work.clone(), state.offline, state.update.clone(), state.upd.latest.clone())
     };
     let count = needs.as_ref().map(|n| n.count).unwrap_or(0);
     let items: Vec<Item> = needs.as_ref().map(|n| n.items.iter().take(MENU_ITEMS).cloned().collect()).unwrap_or_default();
@@ -674,7 +726,10 @@ fn render_now(app: &AppHandle) -> tauri::Result<()> {
     menu.append(&PredefinedMenuItem::separator(app)?)?;
     match &update {
         Some(v) => menu.append(&MenuItem::with_id(app, "restart", format!("Restart to Update to {v}"), true, None::<&str>)?)?,
-        None => menu.append(&MenuItem::with_id(app, "check", "Check for Updates…", true, None::<&str>)?)?,
+        None => match &latest {
+            Some(v) => menu.append(&MenuItem::with_id(app, "install", format!("Update to {v} and Restart"), true, None::<&str>)?)?,
+            None => menu.append(&MenuItem::with_id(app, "check", "Check for Updates…", true, None::<&str>)?)?,
+        },
     }
     let login = app.autolaunch().is_enabled().unwrap_or(false);
     menu.append(&CheckMenuItem::with_id(app, "login", "Open at Login", true, login, None::<&str>)?)?;
@@ -688,6 +743,10 @@ fn render_now(app: &AppHandle) -> tauri::Result<()> {
     }
     if let Some(w) = main_window(app) {
         let _ = w.set_badge_count(if is_paired && count > 0 { Some(count as i64) } else { None });
+    }
+    // An open popover reads again (it keeps whatever is being typed).
+    if let Some(w) = app.get_webview_window("menu").filter(|w| w.is_visible().unwrap_or(false)) {
+        let _ = w.eval("window.boardMenu && window.boardMenu.changed()");
     }
     Ok(())
 }
@@ -731,9 +790,13 @@ fn on_menu(app: &AppHandle, event: MenuEvent) {
         }
         ["check"] => {
             let app = app.clone();
-            tauri::async_runtime::spawn(async move { check_update(&app, true).await });
+            tauri::async_runtime::spawn(async move { update::check(&app, update::How::Manual).await });
         }
         ["restart"] => app.restart(),
+        ["install"] => {
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move { update::check(&app, update::How::Install).await });
+        }
         ["login"] => {
             let auto = app.autolaunch();
             let _ = if auto.is_enabled().unwrap_or(false) { auto.disable() } else { auto.enable() };
@@ -938,28 +1001,8 @@ fn handle_link(app: &AppHandle, raw: &str) {
         Link::Card(id) => open_in_main(app, card_url(&id, None)),
         Link::Add(text) => show_panel(app, Panel { mode: "add".into(), prefill: text, ..Default::default() }),
         Link::Open(url) => open_in_main(app, url),
+        Link::Menu => show_menu(app, None),
         Link::Refused => {}
-    }
-}
-
-async fn check_update(app: &AppHandle, manual: bool) {
-    let Ok(updater) = app.updater() else { return };
-    match updater.check().await {
-        Ok(Some(update)) => {
-            let version = update.version.clone();
-            match update.download_and_install(|_, _| {}, || {}).await {
-                Ok(()) => {
-                    shared(app).state.lock().unwrap().update = Some(version.clone());
-                    render(app);
-                    note(app, &format!("Board {version} is ready"), "Restart Board from the menu bar to finish updating.");
-                }
-                Err(e) if manual => note(app, "Couldn't install the update", &e.to_string()),
-                Err(_) => {}
-            }
-        }
-        Ok(None) if manual => note(app, "Board is up to date", &format!("You have version {}.", env!("CARGO_PKG_VERSION"))),
-        Err(e) if manual => note(app, "Couldn't check for updates", &e.to_string()),
-        _ => {}
     }
 }
 
@@ -1088,7 +1131,8 @@ fn first_run(app: &AppHandle) -> bool {
 }
 
 pub fn run() {
-    let demo = std::env::var("BOARD_DEMO").as_deref() == Ok("1");
+    let demo_env = std::env::var("BOARD_DEMO").unwrap_or_default();
+    let demo = demo_env == "1" || demo_env == "unpaired";
     let hidden = std::env::args().any(|a| a == "--hidden");
     let shared_state = Arc::new(Shared {
         state: Mutex::new(State { zoom: 1.0, ..Default::default() }),
@@ -1096,6 +1140,7 @@ pub fn run() {
         api: Api::new(&user_agent()),
         wake: tokio::sync::Notify::new(),
         demo,
+        unpaired_demo: demo_env == "unpaired",
         pending: Mutex::new(HashMap::new()),
     });
 
@@ -1117,7 +1162,21 @@ pub fn run() {
         )
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .manage(shared_state.clone())
-        .invoke_handler(tauri::generate_handler![panel_info, panel_hide, panel_submit, panel_open_board])
+        .invoke_handler(tauri::generate_handler![
+            panel_info,
+            panel_hide,
+            panel_submit,
+            panel_open_board,
+            menu::menu_load,
+            menu::menu_answer,
+            menu::menu_act,
+            menu::menu_snooze,
+            menu::menu_search,
+            menu::menu_add,
+            menu::menu_open,
+            menu::menu_do,
+            menu::menu_resize
+        ])
         .on_menu_event(on_menu)
         .on_window_event(|window, event| match event {
             WindowEvent::CloseRequested { api, .. } if window.label() == "main" => {
@@ -1132,6 +1191,12 @@ pub fn run() {
             }
             WindowEvent::Focused(false) if window.label() == "quick" => {
                 let _ = window.hide();
+            }
+            WindowEvent::Focused(false) if window.label() == "menu" => {
+                if window.is_visible().unwrap_or(false) {
+                    shared(window.app_handle()).state.lock().unwrap().menu_hidden = Some(Instant::now());
+                    let _ = window.hide();
+                }
             }
             _ => {}
         })
@@ -1151,14 +1216,23 @@ pub fn run() {
                 }
             }
             app.set_menu(app_menu(&handle)?)?;
+            // A click opens the popover; a right-click (or ⌃-click) still gives the plain menu.
             TrayIconBuilder::with_id("board")
                 .icon(tauri::image::Image::from_bytes(include_bytes!("../icons/tray.png"))?)
                 .icon_as_template(true)
-                .show_menu_on_left_click(true)
+                .show_menu_on_left_click(false)
                 .menu(&Menu::new(app)?)
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, rect, .. } = event {
+                        menu::toggle_menu(tray.app_handle(), Some(rect));
+                    }
+                })
                 .build(app)?;
+            shared_state.state.lock().unwrap().snoozed = menu::load_snoozed(&handle);
+            shared_state.state.lock().unwrap().upd = update::load(&handle);
             create_main(&handle, !hidden)?;
             panel_window(&handle)?;
+            menu::menu_window(&handle)?;
 
             let shortcut_app = handle.clone();
             if let Err(e) = handle.global_shortcut().on_shortcut(QUICK_SHORTCUT, move |_app, _shortcut, event| {
@@ -1189,13 +1263,20 @@ pub fn run() {
             tauri::async_runtime::spawn(poll(handle.clone()));
             if demo {
                 tauri::async_runtime::spawn(ipc_probe(handle.clone()));
+                if std::env::var("BOARD_DEMO_MENU").as_deref() == Ok("1") {
+                    let menu_app = handle.clone();
+                    tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(4)).await;
+                        show_menu(&menu_app, None);
+                    });
+                }
             }
             if !demo {
                 let update_app = handle.clone();
                 tauri::async_runtime::spawn(async move {
                     tokio::time::sleep(Duration::from_secs(20)).await;
                     loop {
-                        check_update(&update_app, false).await;
+                        update::check(&update_app, update::How::Background).await;
                         tokio::time::sleep(UPDATE_EVERY).await;
                     }
                 });

@@ -2,7 +2,7 @@
 //! Needs-me reads, and which links and in-page messages the app accepts.
 use std::collections::HashSet;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use url::Url;
 
@@ -41,7 +41,7 @@ pub fn navigation(url: &Url) -> Nav {
 }
 
 /// One "Waiting on you" card as `/api/device/needs` and `/api/device/cards/:id` return it (devices.mjs `deviceItem`).
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct Item {
     pub id: String,
     pub title: String,
@@ -83,14 +83,14 @@ impl Item {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct Needs {
     pub count: usize,
     pub items: Vec<Item>,
 }
 
 /// Work mode as `/api/device/work` returns it (work-mode.mjs `workMode`).
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct Work {
     pub on: bool,
     #[serde(default)]
@@ -153,6 +153,8 @@ pub enum Link {
     /// Quick add, with optional text to start from.
     Add(String),
     Open(Url),
+    /// The menu-bar popover (board://menu).
+    Menu,
     /// Refused: pairing only happens inside the signed-in Board page, never from a link another app can send.
     Refused,
 }
@@ -163,7 +165,7 @@ fn valid_card(id: &str) -> bool {
     !id.is_empty() && id.len() <= 200 && id.chars().all(|c| c.is_ascii_alphanumeric() || "._:-".contains(c))
 }
 
-/// board://needs, board://board, board://projects, board://card/<id>, board://add?text=…, board://open?url=<board link>,
+/// board://menu, board://needs, board://board, board://projects, board://card/<id>, board://add?text=…, board://open?url=<board link>,
 /// or an https://board.zem.cool link itself.
 pub fn parse_link(raw: &str) -> Link {
     let Ok(url) = Url::parse(raw) else { return Link::Show };
@@ -178,6 +180,7 @@ pub fn parse_link(raw: &str) -> Link {
     match host.as_str() {
         "" => Link::Show,
         "pair" => Link::Refused,
+        "menu" => Link::Menu,
         h if VIEWS.contains(&h) => Link::View(h.to_string()),
         "card" => {
             let id = url.path().trim_start_matches('/').to_string();
@@ -204,7 +207,17 @@ pub enum PageMessage {
     Drag,
     Zoom,
     Done { request: String, status: i32 },
+    /// Settings' "App version" row: read the update status, check now, install and restart, or switch auto-update.
+    Update(UpdateAsk),
     Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateAsk {
+    Status,
+    Check,
+    Install,
+    Auto(bool),
 }
 
 fn token(value: &str, min: usize, max: usize) -> bool {
@@ -229,6 +242,14 @@ pub fn parse_page_message(url: &Url) -> PageMessage {
             _ => PageMessage::Unknown,
         },
         "drag" => PageMessage::Drag,
+        "update" => match (query("do").as_str(), query("on").as_str()) {
+            ("status", _) => PageMessage::Update(UpdateAsk::Status),
+            ("check", _) => PageMessage::Update(UpdateAsk::Check),
+            ("install", _) => PageMessage::Update(UpdateAsk::Install),
+            ("auto", "1") => PageMessage::Update(UpdateAsk::Auto(true)),
+            ("auto", "0") => PageMessage::Update(UpdateAsk::Auto(false)),
+            _ => PageMessage::Unknown,
+        },
         "zoom" => PageMessage::Zoom,
         "theme" => parse_rgb(&query("bg")).map(|(r, g, b)| PageMessage::Theme(r, g, b)).unwrap_or(PageMessage::Unknown),
         "done" => {
@@ -326,6 +347,7 @@ mod tests {
     #[test]
     fn links() {
         assert_eq!(parse_link("board://needs"), Link::View("needs".into()));
+        assert_eq!(parse_link("board://menu"), Link::Menu);
         assert_eq!(parse_link("board://card/oz:task:12"), Link::Card("oz:task:12".into()));
         assert_eq!(parse_link("board://card/a%20b"), Link::Show);
         assert_eq!(parse_link("board://add?text=Buy%20milk"), Link::Add("Buy milk".into()));
@@ -354,6 +376,13 @@ mod tests {
         assert_eq!(parse_page_message(&Url::parse("board-app://zoom").unwrap()), PageMessage::Zoom);
         let done = Url::parse("board-app://done?r=abcdef0123&s=201").unwrap();
         assert_eq!(parse_page_message(&done), PageMessage::Done { request: "abcdef0123".into(), status: 201 });
+        let up = |q: &str| parse_page_message(&Url::parse(&format!("board-app://update?{q}")).unwrap());
+        assert_eq!(up("do=check"), PageMessage::Update(UpdateAsk::Check));
+        assert_eq!(up("do=install"), PageMessage::Update(UpdateAsk::Install));
+        assert_eq!(up("do=status"), PageMessage::Update(UpdateAsk::Status));
+        assert_eq!(up("do=auto&on=0"), PageMessage::Update(UpdateAsk::Auto(false)));
+        assert_eq!(up("do=auto&on=yes"), PageMessage::Unknown);
+        assert_eq!(up("do=rm"), PageMessage::Unknown);
     }
 
     #[test]

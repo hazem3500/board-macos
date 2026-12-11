@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Board</title>
+  <link rel="stylesheet" href="menu.css">
+</head>
+<body>
+  <div class="pop" id="pop">
+    <header class="top" id="top">
+      <label class="find" id="find">
+        <svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.75"/><path d="m10.5 10.5 3.25 3.25"/></svg>
+        <input id="q" type="text" placeholder="Search or add a task" aria-label="Search the Board or add a task" maxlength="500" spellcheck="false" autocomplete="off">
+        <kbd id="q-hint" aria-hidden="true">/</kbd>
+      </label>
+    </header>
+    <main class="body" id="body" tabindex="-1"></main>
+    <footer class="foot" id="foot">
+      <button type="button" class="item" data-do="open">Open Board</button>
+      <button type="button" class="item" data-do="work" id="work" hidden><span class="check" aria-hidden="true"></span><span class="grow">Work mode</span><span class="aside" id="work-label"></span></button>
+      <div class="rule" role="separator"></div>
+      <button type="button" class="item" data-do="check" id="update">Check for Updates…</button>
+      <button type="button" class="item" data-do="login" id="login" role="menuitemcheckbox"><span class="check" aria-hidden="true"></span><span class="grow">Open at Login</span></button>
+      <button type="button" class="item" data-do="quit"><span class="grow">Quit Board</span><kbd>⌘Q</kbd></button>
+    </footer>
+  </div>
+  <p class="toast" id="toast" role="status" aria-live="polite"></p>
+  <script src="menu.js"></script>
+</body>
+</html>
