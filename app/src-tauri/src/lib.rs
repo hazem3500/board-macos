@@ -115,8 +115,8 @@ const PAGE_SCRIPT: &str = r#"(() => {
   // The header is the title bar: drag it to move the window, double-click it to zoom. Controls in it stay controls.
   const still = 'a,button,input,select,textarea,label,summary,[role=button],[role=tab],[role=link],[contenteditable=""],[contenteditable=true]';
   const onBar = t => t instanceof Element && !!t.closest('[data-app-drag]') && !t.closest(still);
-  addEventListener('mousedown', e => { if (e.button === 0 && e.detail === 1 && onBar(e.target)) { e.preventDefault(); send('drag') } }, true);
-  addEventListener('dblclick', e => { if (onBar(e.target)) { e.preventDefault(); send('zoom') } }, true);
+  // The second press of a double-click zooms: the first already went to the native drag, so no dblclick follows.
+  addEventListener('mousedown', e => { if (e.button === 0 && e.detail <= 2 && onBar(e.target)) { e.preventDefault(); send(e.detail === 2 ? 'zoom' : 'drag') } }, true);
   // Full screen hides the traffic lights, so the header gives their room back.
   const full = () => root.classList.toggle('board-mac-full', innerWidth >= screen.width && innerHeight >= screen.height);
   addEventListener('resize', full);
@@ -180,13 +180,32 @@ fn create_main(app: &AppHandle, visible: bool) -> tauri::Result<WebviewWindow> {
         .hidden_title(true)
         .traffic_light_position(tauri::LogicalPosition::new(20.0, 20.0));
     let window = builder.build()?;
-    // Built hidden, so its first frame is already the Mac's light or dark surface, never a white window.
+    // Built hidden, so its first frame is already the page's last surface (or the Mac's light or dark one), never a
+    // white window.
     let dark = window.theme().map(|t| t == Theme::Dark).unwrap_or(false);
-    let _ = window.set_background_color(Some(if dark { DARK_SURFACE } else { LIGHT_SURFACE }));
+    let surface = saved_surface(app).unwrap_or(if dark { DARK_SURFACE } else { LIGHT_SURFACE });
+    let _ = window.set_background_color(Some(surface));
+    let Color(r, g, b, _) = surface;
+    let _ = window.set_theme(Some(if logic::is_dark(r, g, b) { Theme::Dark } else { Theme::Light }));
     if visible {
         let _ = window.show();
     }
     Ok(window)
+}
+
+/// The page's surface colour from the last run (app config dir, `surface`: "r,g,b").
+fn saved_surface(app: &AppHandle) -> Option<Color> {
+    let text = std::fs::read_to_string(app.path().app_config_dir().ok()?.join("surface")).ok()?;
+    let mut parts = text.trim().split(',').map(|p| p.trim().parse::<u8>().ok());
+    let (r, g, b) = (parts.next()??, parts.next()??, parts.next()??);
+    Some(Color(r, g, b, 255))
+}
+
+fn save_surface(app: &AppHandle, r: u8, g: u8, b: u8) {
+    if let Ok(dir) = app.path().app_config_dir() {
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(dir.join("surface"), format!("{r},{g},{b}"));
+    }
 }
 
 /// Every navigation in the main window (logic::navigation, review change 1). `board-app://` is the page talking to the
@@ -262,6 +281,7 @@ async fn page_message(app: &AppHandle, url: &Url) {
                 // The traffic lights and window chrome follow the page's own pick (Light, Dark or System).
                 let _ = w.set_theme(Some(if logic::is_dark(r, g, b) { Theme::Dark } else { Theme::Light }));
             }
+            save_surface(app, r, g, b);
         }
         PageMessage::Drag => {
             if let Some(w) = main_window(app) {
